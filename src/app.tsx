@@ -31,7 +31,7 @@ export default function App() {
   const agent = useAgent<IncidentState>({
     agent: "IncidentAgent",
     name: incidentId,
-    onStateUpdate: (state) => setRecord(state),
+    onStateUpdate: (state) => setRecord(state)
   });
 
   const { messages, sendMessage, status, stop } = useAgentChat({ agent });
@@ -56,7 +56,9 @@ export default function App() {
     <div className="shell" data-severity={severity ?? "none"}>
       <header className="topbar">
         <span className="sev-pill">{severity ?? "No severity"}</span>
-        <h1 className="incident-title">{record?.title ?? "Loading incident"}</h1>
+        <h1 className="incident-title">
+          {record?.title ?? "Loading incident"}
+        </h1>
         <span className="incident-id">{incidentId}</span>
         <button className="btn quiet" onClick={openNewIncident}>
           New incident
@@ -128,7 +130,11 @@ export default function App() {
                 Stop
               </button>
             ) : (
-              <button className="btn primary" onClick={send} disabled={!draftText.trim()}>
+              <button
+                className="btn primary"
+                onClick={send}
+                disabled={!draftText.trim()}
+              >
                 Send
               </button>
             )}
@@ -172,7 +178,7 @@ function Timeline({ entries }: { entries: TimelineEntry[] }) {
               <time dateTime={e.at}>
                 {new Date(e.at).toLocaleTimeString([], {
                   hour: "2-digit",
-                  minute: "2-digit",
+                  minute: "2-digit"
                 })}
               </time>
               <span className="tl-kind">{e.kind}</span>
@@ -189,7 +195,7 @@ function InvestigationPanel({
   record,
   onStart,
   onApprove,
-  onReject,
+  onReject
 }: {
   record: IncidentState | null;
   onStart: () => Promise<unknown>;
@@ -232,7 +238,9 @@ function InvestigationPanel({
         <p className="status">Working: {inv.step ?? "starting"}</p>
       )}
       {inv?.status === "failed" && (
-        <p className="status bad">Draft failed: {inv.error ?? "unknown error"}</p>
+        <p className="status bad">
+          Draft failed: {inv.error ?? "unknown error"}
+        </p>
       )}
       {inv?.status === "rejected" && (
         <p className="status">
@@ -255,7 +263,10 @@ function InvestigationPanel({
               placeholder="on-call"
             />
           </label>
-          <button className="btn primary" onClick={() => run(() => onApprove(reviewer))}>
+          <button
+            className="btn primary"
+            onClick={() => run(() => onApprove(reviewer))}
+          >
             Approve and save
           </button>
           <label>

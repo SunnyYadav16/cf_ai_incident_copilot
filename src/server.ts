@@ -11,7 +11,7 @@ import {
   stepCountIs,
   streamText,
   tool,
-  wrapLanguageModel,
+  wrapLanguageModel
 } from "ai";
 import { z } from "zod";
 import { messageText, planCompaction, renderTranscript } from "./context";
@@ -73,7 +73,7 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
     timeline: [],
     summary: "",
     summarizedThrough: 0,
-    investigation: null,
+    investigation: null
   };
 
   async onChatMessage() {
@@ -97,19 +97,19 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
       // the provider dedupes streamed tool calls.
       model: wrapLanguageModel({
         model: workersai(MODEL),
-        middleware: simulateStreamingMiddleware(),
+        middleware: simulateStreamingMiddleware()
       }),
       system: this.systemPrompt(),
       messages: pruneMessages({
         messages: await convertToModelMessages(recent),
-        toolCalls: "before-last-2-messages",
+        toolCalls: "before-last-2-messages"
       }),
       tools: this.tools(),
       // Llama makes one tool call per step; leave room for several calls plus the reply.
       stopWhen: stepCountIs(10),
       // Without this, model and tool errors vanish: the UI shows no reply and
       // nothing is logged.
-      onError: ({ error }) => console.error("chat stream error", error),
+      onError: ({ error }) => console.error("chat stream error", error)
     });
 
     return result.toUIMessageStreamResponse();
@@ -121,13 +121,13 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
     const plan = planCompaction(
       this.messages.map(messageText),
       this.state.summarizedThrough,
-      { budgetTokens: CONTEXT_BUDGET_TOKENS, keepRecent: KEEP_RECENT_MESSAGES },
+      { budgetTokens: CONTEXT_BUDGET_TOKENS, keepRecent: KEEP_RECENT_MESSAGES }
     );
     if (!plan) return;
 
     const workersai = createWorkersAI({ binding: this.env.AI });
     const chunk = renderTranscript(
-      this.messages.slice(this.state.summarizedThrough, plan.foldUntil),
+      this.messages.slice(this.state.summarizedThrough, plan.foldUntil)
     );
 
     const { text } = await generateText({
@@ -139,14 +139,14 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
         "taken, and open questions. Drop pleasantries. Under 250 words.",
       prompt:
         `Existing summary:\n${this.state.summary || "(none)"}\n\n` +
-        `New transcript:\n${chunk}`,
+        `New transcript:\n${chunk}`
     });
 
     if (!text.trim()) return; // keep the old window rather than lose context
     this.setState({
       ...this.state,
       summary: text.trim(),
-      summarizedThrough: plan.foldUntil,
+      summarizedThrough: plan.foldUntil
     });
   }
 
@@ -154,9 +154,9 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
     const s = this.state;
     const timeline = s.timeline.length
       ? s.timeline
-        .slice(-15)
-        .map((e) => `- ${e.at} [${e.kind}] ${e.note}`)
-        .join("\n")
+          .slice(-15)
+          .map((e) => `- ${e.at} [${e.kind}] ${e.note}`)
+          .join("\n")
       : "(empty)";
 
     return [
@@ -172,7 +172,7 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
       "",
       `Incident: ${s.title} | Severity: ${s.severity ?? "not set"}`,
       `Timeline (latest 15):\n${timeline}`,
-      s.summary ? `Summary of earlier conversation:\n${s.summary}` : "",
+      s.summary ? `Summary of earlier conversation:\n${s.summary}` : ""
     ]
       .filter(Boolean)
       .join("\n");
@@ -185,20 +185,20 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
           "Add an entry to the incident timeline when the responder reports a symptom, an action they took, a finding, or a decision.",
         inputSchema: z.object({
           kind: z.enum(["symptom", "action", "finding", "decision"]),
-          note: z.string().min(1).max(300),
+          note: z.string().min(1).max(300)
         }),
         execute: async ({ kind, note }) => {
           const entry: TimelineEntry = {
             at: new Date().toISOString(),
             kind,
-            note,
+            note
           };
           this.setState({
             ...this.state,
-            timeline: [...this.state.timeline, entry],
+            timeline: [...this.state.timeline, entry]
           });
           return { recorded: true, entries: this.state.timeline.length };
-        },
+        }
       }),
 
       setIncidentDetails: tool({
@@ -206,16 +206,16 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
           "Set the incident title and/or severity. Only use a severity the responder stated or confirmed.",
         inputSchema: z.object({
           title: z.string().min(3).max(120).optional(),
-          severity: z.enum(["SEV1", "SEV2", "SEV3", "SEV4"]).optional(),
+          severity: z.enum(["SEV1", "SEV2", "SEV3", "SEV4"]).optional()
         }),
         execute: async ({ title, severity }) => {
           this.setState({
             ...this.state,
             title: title ?? this.state.title,
-            severity: severity ?? this.state.severity,
+            severity: severity ?? this.state.severity
           });
           return { title: this.state.title, severity: this.state.severity };
-        },
+        }
       }),
 
       startInvestigation: tool({
@@ -226,10 +226,10 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
             .string()
             .max(200)
             .optional()
-            .describe("Anything the responder wants the write-up to focus on"),
+            .describe("Anything the responder wants the write-up to focus on")
         }),
-        execute: async ({ focus }) => this.launchInvestigation(focus),
-      }),
+        execute: async ({ focus }) => this.launchInvestigation(focus)
+      })
     };
   }
 
@@ -242,13 +242,13 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
     ) {
       return {
         started: false,
-        reason: `An investigation is already ${current.status}.`,
+        reason: `An investigation is already ${current.status}.`
       };
     }
     if (this.state.timeline.length === 0) {
       return {
         started: false,
-        reason: "The timeline is empty. Record what happened first.",
+        reason: "The timeline is empty. Record what happened first."
       };
     }
 
@@ -260,14 +260,14 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
 
     this.setState({
       ...this.state,
-      investigation: { instanceId, status: "running", step: "starting" },
+      investigation: { instanceId, status: "running", step: "starting" }
     });
 
     try {
       await this.runWorkflow(
         "INVESTIGATION_WORKFLOW",
         { focus, previousFeedback },
-        { id: instanceId },
+        { id: instanceId }
       );
     } catch (err) {
       this.setState({
@@ -275,8 +275,8 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
         investigation: {
           instanceId,
           status: "failed",
-          error: err instanceof Error ? err.message : String(err),
-        },
+          error: err instanceof Error ? err.message : String(err)
+        }
       });
       return { started: false, reason: "The investigation could not start." };
     }
@@ -298,7 +298,7 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
     }
     await this.approveWorkflow(inv.instanceId, {
       reason: "Approved in the incident UI",
-      metadata: { approvedBy: approvedBy.trim() || "on-call" },
+      metadata: { approvedBy: approvedBy.trim() || "on-call" }
     });
     return { approved: true };
   }
@@ -312,7 +312,7 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
     const reason = feedback.trim() || "Rejected without notes";
     this.setState({
       ...this.state,
-      investigation: { ...inv, status: "rejected", feedback: reason },
+      investigation: { ...inv, status: "rejected", feedback: reason }
     });
     await this.rejectWorkflow(inv.instanceId, { reason });
     return { rejected: true };
@@ -323,20 +323,24 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
   async getSnapshot(): Promise<IncidentSnapshot> {
     const s = this.state;
     const transcript = renderTranscript(
-      this.messages.slice(s.summarizedThrough),
+      this.messages.slice(s.summarizedThrough)
     );
     return {
       title: s.title,
       severity: s.severity,
       timeline: s.timeline,
       summary: s.summary,
-      transcript: transcript.slice(-12000),
+      transcript: transcript.slice(-12000)
     };
   }
 
   // Idempotent: a retried workflow step must not publish twice or add a second
   // timeline entry.
-  async publishPostmortem(instanceId: string, draft: string, approvedBy: string) {
+  async publishPostmortem(
+    instanceId: string,
+    draft: string,
+    approvedBy: string
+  ) {
     const approvedAt = new Date().toISOString();
     this.sql`CREATE TABLE IF NOT EXISTS postmortems (
       instance_id TEXT PRIMARY KEY,
@@ -344,7 +348,8 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
       approved_by TEXT NOT NULL,
       approved_at TEXT NOT NULL
     )`;
-    this.sql`INSERT OR IGNORE INTO postmortems (instance_id, body, approved_by, approved_at)
+    this
+      .sql`INSERT OR IGNORE INTO postmortems (instance_id, body, approved_by, approved_at)
       VALUES (${instanceId}, ${draft}, ${approvedBy}, ${approvedAt})`;
 
     const inv = this.state.investigation;
@@ -356,16 +361,16 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
         instanceId,
         status: "published",
         draft,
-        approvedBy,
+        approvedBy
       },
       timeline: [
         ...this.state.timeline,
         {
           at: approvedAt,
           kind: "decision",
-          note: `Postmortem approved by ${approvedBy}`,
-        },
-      ],
+          note: `Postmortem approved by ${approvedBy}`
+        }
+      ]
     });
   }
 
@@ -374,7 +379,7 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
   async onWorkflowProgress(
     _workflowName: string,
     instanceId: string,
-    progress: unknown,
+    progress: unknown
   ) {
     const inv = this.state.investigation;
     const step = (progress as { step?: string })?.step;
@@ -386,13 +391,13 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
   async onWorkflowError(
     _workflowName: string,
     instanceId: string,
-    error: string,
+    error: string
   ) {
     const inv = this.state.investigation;
     if (inv?.instanceId === instanceId && inv.status !== "rejected") {
       this.setState({
         ...this.state,
-        investigation: { ...inv, status: "failed", error },
+        investigation: { ...inv, status: "failed", error }
       });
     }
   }
@@ -407,7 +412,7 @@ type InvestigationParams = { focus?: string; previousFeedback?: string };
 
 const RETRY = {
   retries: { limit: 3, delay: "5 seconds", backoff: "exponential" },
-  timeout: "2 minutes",
+  timeout: "2 minutes"
 } as const;
 
 export class InvestigationWorkflow extends AgentWorkflow<
@@ -416,7 +421,7 @@ export class InvestigationWorkflow extends AgentWorkflow<
 > {
   async run(
     event: AgentWorkflowEvent<InvestigationParams>,
-    step: AgentWorkflowStep,
+    step: AgentWorkflowStep
   ) {
     const { focus, previousFeedback } = event.payload;
 
@@ -427,32 +432,33 @@ export class InvestigationWorkflow extends AgentWorkflow<
         // cannot serialize.
         const s: IncidentSnapshot = await this.agent.getSnapshot();
         return s;
-      },
+      }
     );
 
     await this.reportProgress({ step: "analyzing", status: "running" });
     const analysis = await step.do("analyze", RETRY, async () =>
       this.complete(
         "You analyze production incidents. Using only the provided record, list: " +
-        "1) what users experienced, 2) the sequence of events, 3) the most likely " +
-        "cause, clearly marked as a hypothesis when the record does not confirm it, " +
-        "4) what is still unknown. Do not invent facts.",
-        incidentRecord(snapshot) + (focus ? `\n\nResponder focus: ${focus}` : ""),
-      ),
+          "1) what users experienced, 2) the sequence of events, 3) the most likely " +
+          "cause, clearly marked as a hypothesis when the record does not confirm it, " +
+          "4) what is still unknown. Do not invent facts.",
+        incidentRecord(snapshot) +
+          (focus ? `\n\nResponder focus: ${focus}` : "")
+      )
     );
 
     await this.reportProgress({ step: "drafting", status: "running" });
     const draft = await step.do("draft-postmortem", RETRY, async () =>
       this.complete(
         "Write a blameless postmortem in Markdown with these sections: Summary, " +
-        "Impact, Timeline, Root cause, What went well, What went poorly, Action " +
-        "items (each with an owner placeholder). Use only facts from the record " +
-        "and the analysis. Mark anything unconfirmed as unconfirmed.",
+          "Impact, Timeline, Root cause, What went well, What went poorly, Action " +
+          "items (each with an owner placeholder). Use only facts from the record " +
+          "and the analysis. Mark anything unconfirmed as unconfirmed.",
         `${incidentRecord(snapshot)}\n\nAnalysis:\n${analysis}` +
-        (previousFeedback
-          ? `\n\nA reviewer rejected the previous draft with this feedback. Address it:\n${previousFeedback}`
-          : ""),
-      ),
+          (previousFeedback
+            ? `\n\nA reviewer rejected the previous draft with this feedback. Address it:\n${previousFeedback}`
+            : "")
+      )
     );
 
     await step.mergeAgentState({
@@ -460,14 +466,14 @@ export class InvestigationWorkflow extends AgentWorkflow<
         instanceId: this.workflowId,
         status: "awaiting-approval",
         step: "waiting for review",
-        draft,
-      },
+        draft
+      }
     });
 
     let approval: { approvedBy?: string } | null | undefined;
     try {
       approval = await this.waitForApproval<{ approvedBy?: string }>(step, {
-        timeout: "24 hours",
+        timeout: "24 hours"
       });
     } catch {
       // Rejected. The agent already stored the reviewer's feedback.
@@ -480,15 +486,15 @@ export class InvestigationWorkflow extends AgentWorkflow<
           instanceId: this.workflowId,
           status: "rejected",
           draft,
-          feedback: "No review within 24 hours.",
-        },
+          feedback: "No review within 24 hours."
+        }
       });
       return { published: false };
     }
 
     const approvedBy = approval.approvedBy ?? "on-call";
     await step.do("publish", async () =>
-      this.agent.publishPostmortem(this.workflowId, draft, approvedBy),
+      this.agent.publishPostmortem(this.workflowId, draft, approvedBy)
     );
 
     await step.reportComplete({ published: true });
@@ -500,7 +506,7 @@ export class InvestigationWorkflow extends AgentWorkflow<
     const { text } = await generateText({
       model: workersai(MODEL),
       system,
-      prompt,
+      prompt
     });
     if (!text.trim()) throw new Error("Model returned an empty response");
     return text.trim();
@@ -516,7 +522,7 @@ function incidentRecord(s: IncidentSnapshot): string {
     `Severity: ${s.severity ?? "not set"}`,
     `Timeline:\n${timeline || "(empty)"}`,
     s.summary ? `Earlier conversation summary:\n${s.summary}` : "",
-    `Recent conversation:\n${s.transcript}`,
+    `Recent conversation:\n${s.transcript}`
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -528,5 +534,5 @@ export default {
       (await routeAgentRequest(request, env)) ||
       new Response("Not found", { status: 404 })
     );
-  },
+  }
 } satisfies ExportedHandler<Env>;
