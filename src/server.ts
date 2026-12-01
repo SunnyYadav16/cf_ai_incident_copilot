@@ -1,207 +1,504 @@
+import { AIChatAgent } from "@cloudflare/ai-chat";
+import { callable, routeAgentRequest } from "agents";
+import { AgentWorkflow } from "agents/workflows";
+import type { AgentWorkflowEvent, AgentWorkflowStep } from "agents/workflows";
 import { createWorkersAI } from "workers-ai-provider";
-import { callable, routeAgentRequest, type Schedule } from "agents";
-import { getSchedulePrompt, scheduleSchema } from "agents/schedule";
-import { AIChatAgent, type OnChatMessageOptions } from "@cloudflare/ai-chat";
 import {
   convertToModelMessages,
+  generateText,
   pruneMessages,
   stepCountIs,
   streamText,
-  tool
+  tool,
 } from "ai";
 import { z } from "zod";
+import { messageText, planCompaction, renderTranscript } from "./context";
 
-export class ChatAgent extends AIChatAgent<Env> {
-  maxPersistedMessages = 100;
-  chatRecovery = true;
-  // Wait for MCP connections to be re-established after hibernation before
-  // processing a message, so MCP tools aren't intermittently missing.
-  waitForMcpConnections = true;
+// One place to change the model. Check the Workers AI catalog that this ID supports
+// function calling; if tool calls misbehave, swap the model here.
+export const MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
-  onStart() {
-    // Configure OAuth popup behavior for MCP servers that require authentication
-    this.mcp.configureOAuthCallback({
-      customHandler: (result) => {
-        if (result.authSuccess) {
-          return new Response("<script>window.close();</script>", {
-            headers: { "content-type": "text/html" },
-            status: 200
-          });
-        }
-        return new Response(
-          `Authentication Failed: ${result.authError || "Unknown error"}`,
-          { headers: { "content-type": "text/plain" }, status: 400 }
-        );
-      }
-    });
-  }
+const CONTEXT_BUDGET_TOKENS = 6000;
+const KEEP_RECENT_MESSAGES = 8;
 
-  @callable()
-  async addServer(name: string, url: string) {
-    return await this.addMcpServer(name, url);
-  }
+export type Severity = "SEV1" | "SEV2" | "SEV3" | "SEV4";
+export type TimelineKind = "symptom" | "action" | "finding" | "decision";
+export type TimelineEntry = { at: string; kind: TimelineKind; note: string };
 
-  @callable()
-  async removeServer(serverId: string) {
-    await this.removeMcpServer(serverId);
-  }
+export type InvestigationStatus =
+  | "running"
+  | "awaiting-approval"
+  | "published"
+  | "rejected"
+  | "failed";
 
-  async onChatMessage(_onFinish: unknown, options?: OnChatMessageOptions) {
-    const mcpTools = this.mcp.getAITools();
+export type Investigation = {
+  instanceId: string;
+  status: InvestigationStatus;
+  step?: string;
+  draft?: string;
+  feedback?: string;
+  error?: string;
+  approvedBy?: string;
+};
+
+export type IncidentState = {
+  title: string;
+  severity: Severity | null;
+  timeline: TimelineEntry[];
+  summary: string; // rolling summary of messages before summarizedThrough
+  summarizedThrough: number;
+  investigation: Investigation | null;
+};
+
+export type IncidentSnapshot = {
+  title: string;
+  severity: Severity | null;
+  timeline: TimelineEntry[];
+  summary: string;
+  transcript: string;
+};
+
+// ---------------------------------------------------------------------------
+// The agent. One instance per incident, addressed by name (the incident ID).
+// A Durable Object processes one event at a time, so every write to this
+// incident's state goes through a single writer. No lease or lock needed.
+// ---------------------------------------------------------------------------
+export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
+  initialState: IncidentState = {
+    title: "Untitled incident",
+    severity: null,
+    timeline: [],
+    summary: "",
+    summarizedThrough: 0,
+    investigation: null,
+  };
+
+  async onChatMessage() {
     const workersai = createWorkersAI({ binding: this.env.AI });
 
+    // Chat history was cleared: drop the summary that described it.
+    if (this.state.summarizedThrough > this.messages.length) {
+      this.setState({ ...this.state, summary: "", summarizedThrough: 0 });
+    }
+
+    await this.compactIfNeeded();
+
+    const recent = this.messages.slice(this.state.summarizedThrough);
+
     const result = streamText({
-      model: workersai("@cf/moonshotai/kimi-k2.7-code", {
-        sessionAffinity: this.sessionAffinity
-      }),
-      system: `You are a helpful assistant that can understand images. You can check the weather, get the user's timezone, run calculations, and schedule tasks. When users share images, describe what you see and answer questions about them.
-
-${getSchedulePrompt({ date: new Date() })}
-
-If the user asks to schedule a task, use the schedule tool to schedule the task.`,
-      // Prune old tool calls and reasoning to save tokens on long conversations
+      model: workersai(MODEL),
+      system: this.systemPrompt(),
       messages: pruneMessages({
-        messages: await convertToModelMessages(this.messages),
+        messages: await convertToModelMessages(recent),
         toolCalls: "before-last-2-messages",
-        reasoning: "before-last-message"
       }),
-      tools: {
-        // MCP tools from connected servers
-        ...mcpTools,
-
-        // Server-side tool: runs automatically on the server
-        getWeather: tool({
-          description: "Get the current weather for a city",
-          inputSchema: z.object({
-            city: z.string().describe("City name")
-          }),
-          execute: async ({ city }) => {
-            // Replace with a real weather API in production
-            const conditions = ["sunny", "cloudy", "rainy", "snowy"];
-            const temp = Math.floor(Math.random() * 30) + 5;
-            return {
-              city,
-              temperature: temp,
-              condition:
-                conditions[Math.floor(Math.random() * conditions.length)],
-              unit: "celsius"
-            };
-          }
-        }),
-
-        // Client-side tool: no execute function — the browser handles it
-        getUserTimezone: tool({
-          description:
-            "Get the user's timezone from their browser. Use this when you need to know the user's local time.",
-          inputSchema: z.object({})
-        }),
-
-        // Approval tool: requires user confirmation before executing
-        calculate: tool({
-          description:
-            "Perform a math calculation with two numbers. Requires user approval for large numbers.",
-          inputSchema: z.object({
-            a: z.number().describe("First number"),
-            b: z.number().describe("Second number"),
-            operator: z
-              .enum(["+", "-", "*", "/", "%"])
-              .describe("Arithmetic operator")
-          }),
-          needsApproval: async ({ a, b }) =>
-            Math.abs(a) > 1000 || Math.abs(b) > 1000,
-          execute: async ({ a, b, operator }) => {
-            const ops: Record<string, (x: number, y: number) => number> = {
-              "+": (x, y) => x + y,
-              "-": (x, y) => x - y,
-              "*": (x, y) => x * y,
-              "/": (x, y) => x / y,
-              "%": (x, y) => x % y
-            };
-            if (operator === "/" && b === 0) {
-              return { error: "Division by zero" };
-            }
-            return {
-              expression: `${a} ${operator} ${b}`,
-              result: ops[operator](a, b)
-            };
-          }
-        }),
-
-        scheduleTask: tool({
-          description:
-            "Schedule a task to be executed at a later time. Use this when the user asks to be reminded or wants something done later.",
-          inputSchema: scheduleSchema,
-          execute: async ({ when, description }) => {
-            if (when.type === "no-schedule") {
-              return "Not a valid schedule input";
-            }
-            const input =
-              when.type === "scheduled"
-                ? when.date
-                : when.type === "delayed"
-                  ? when.delayInSeconds
-                  : when.type === "cron"
-                    ? when.cron
-                    : null;
-            if (!input) return "Invalid schedule type";
-            try {
-              this.schedule(input, "executeTask", description, {
-                idempotent: true
-              });
-              return `Task scheduled: "${description}" (${when.type}: ${input})`;
-            } catch (error) {
-              return `Error scheduling task: ${error}`;
-            }
-          }
-        }),
-
-        getScheduledTasks: tool({
-          description: "List all tasks that have been scheduled",
-          inputSchema: z.object({}),
-          execute: async () => {
-            const tasks = this.getSchedules();
-            return tasks.length > 0 ? tasks : "No scheduled tasks found.";
-          }
-        }),
-
-        cancelScheduledTask: tool({
-          description: "Cancel a scheduled task by its ID",
-          inputSchema: z.object({
-            taskId: z.string().describe("The ID of the task to cancel")
-          }),
-          execute: async ({ taskId }) => {
-            try {
-              this.cancelSchedule(taskId);
-              return `Task ${taskId} cancelled.`;
-            } catch (error) {
-              return `Error cancelling task: ${error}`;
-            }
-          }
-        })
-      },
-      stopWhen: stepCountIs(20),
-      abortSignal: options?.abortSignal
+      tools: this.tools(),
+      stopWhen: stepCountIs(5),
     });
 
     return result.toUIMessageStreamResponse();
   }
 
-  async executeTask(description: string, _task: Schedule<string>) {
-    // Do the actual work here (send email, call API, etc.)
-    console.log(`Executing scheduled task: ${description}`);
-
-    // Notify connected clients via a broadcast event.
-    // We use broadcast() instead of saveMessages() to avoid injecting
-    // into chat history — that would cause the AI to see the notification
-    // as new context and potentially loop.
-    this.broadcast(
-      JSON.stringify({
-        type: "scheduled-task",
-        description,
-        timestamp: new Date().toISOString()
-      })
+  // Fold old turns into the rolling summary once the unsummarized tail is over
+  // budget. Runs before the model call, only on the turns that need it.
+  private async compactIfNeeded() {
+    const plan = planCompaction(
+      this.messages.map(messageText),
+      this.state.summarizedThrough,
+      { budgetTokens: CONTEXT_BUDGET_TOKENS, keepRecent: KEEP_RECENT_MESSAGES },
     );
+    if (!plan) return;
+
+    const workersai = createWorkersAI({ binding: this.env.AI });
+    const chunk = renderTranscript(
+      this.messages.slice(this.state.summarizedThrough, plan.foldUntil),
+    );
+
+    const { text } = await generateText({
+      model: workersai(MODEL),
+      system:
+        "You maintain a running summary of an incident-response chat. " +
+        "Merge the new transcript into the existing summary. Keep facts, " +
+        "timestamps, error messages, hypotheses (marked as hypotheses), actions " +
+        "taken, and open questions. Drop pleasantries. Under 250 words.",
+      prompt:
+        `Existing summary:\n${this.state.summary || "(none)"}\n\n` +
+        `New transcript:\n${chunk}`,
+    });
+
+    if (!text.trim()) return; // keep the old window rather than lose context
+    this.setState({
+      ...this.state,
+      summary: text.trim(),
+      summarizedThrough: plan.foldUntil,
+    });
   }
+
+  private systemPrompt(): string {
+    const s = this.state;
+    const timeline = s.timeline.length
+      ? s.timeline
+        .slice(-15)
+        .map((e) => `- ${e.at} [${e.kind}] ${e.note}`)
+        .join("\n")
+      : "(empty)";
+
+    return [
+      "You are an incident copilot helping an on-call engineer stabilize a production issue, keep an accurate record, and hand off cleanly.",
+      "",
+      "Rules:",
+      "- Ask for the specific signal (exact error text, which graph moved, recent deploys or config changes) before suggesting a cause. Label guesses as hypotheses.",
+      "- When the responder reports a symptom, an action they took, a finding, or a decision, record it with recordTimeline. Record what they said, not what you suspect.",
+      "- Set severity only when the responder states it or confirms your suggestion.",
+      "- Call startInvestigation only when the responder asks for a postmortem, write-up, or investigation.",
+      "- You cannot run commands or change any system. Never say an action happened unless the responder said so.",
+      "- Keep replies short. Lead with the next concrete step.",
+      "",
+      `Incident: ${s.title} | Severity: ${s.severity ?? "not set"}`,
+      `Timeline (latest 15):\n${timeline}`,
+      s.summary ? `Summary of earlier conversation:\n${s.summary}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  private tools() {
+    return {
+      recordTimeline: tool({
+        description:
+          "Add an entry to the incident timeline when the responder reports a symptom, an action they took, a finding, or a decision.",
+        inputSchema: z.object({
+          kind: z.enum(["symptom", "action", "finding", "decision"]),
+          note: z.string().min(1).max(300),
+        }),
+        execute: async ({ kind, note }) => {
+          const entry: TimelineEntry = {
+            at: new Date().toISOString(),
+            kind,
+            note,
+          };
+          this.setState({
+            ...this.state,
+            timeline: [...this.state.timeline, entry],
+          });
+          return { recorded: true, entries: this.state.timeline.length };
+        },
+      }),
+
+      setIncidentDetails: tool({
+        description:
+          "Set the incident title and/or severity. Only use a severity the responder stated or confirmed.",
+        inputSchema: z.object({
+          title: z.string().min(3).max(120).optional(),
+          severity: z.enum(["SEV1", "SEV2", "SEV3", "SEV4"]).optional(),
+        }),
+        execute: async ({ title, severity }) => {
+          this.setState({
+            ...this.state,
+            title: title ?? this.state.title,
+            severity: severity ?? this.state.severity,
+          });
+          return { title: this.state.title, severity: this.state.severity };
+        },
+      }),
+
+      startInvestigation: tool({
+        description:
+          "Start a background investigation that analyzes the incident and drafts a postmortem for human review. Only call when the responder asks for it.",
+        inputSchema: z.object({
+          focus: z
+            .string()
+            .max(200)
+            .optional()
+            .describe("Anything the responder wants the write-up to focus on"),
+        }),
+        execute: async ({ focus }) => this.launchInvestigation(focus),
+      }),
+    };
+  }
+
+  // Shared by the chat tool and the UI button.
+  private async launchInvestigation(focus?: string) {
+    const current = this.state.investigation;
+    if (
+      current &&
+      (current.status === "running" || current.status === "awaiting-approval")
+    ) {
+      return {
+        started: false,
+        reason: `An investigation is already ${current.status}.`,
+      };
+    }
+    if (this.state.timeline.length === 0) {
+      return {
+        started: false,
+        reason: "The timeline is empty. Record what happened first.",
+      };
+    }
+
+    // Write state BEFORE starting the workflow, using our own instance ID, so the
+    // workflow's first state update can never be overwritten by this one.
+    const instanceId = crypto.randomUUID();
+    const previousFeedback =
+      current?.status === "rejected" ? current.feedback : undefined;
+
+    this.setState({
+      ...this.state,
+      investigation: { instanceId, status: "running", step: "starting" },
+    });
+
+    try {
+      await this.runWorkflow(
+        "INVESTIGATION_WORKFLOW",
+        { focus, previousFeedback },
+        { id: instanceId },
+      );
+    } catch (err) {
+      this.setState({
+        ...this.state,
+        investigation: {
+          instanceId,
+          status: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        },
+      });
+      return { started: false, reason: "The investigation could not start." };
+    }
+    return { started: true, instanceId };
+  }
+
+  // ---- Called from the UI -------------------------------------------------
+
+  @callable()
+  async startInvestigationFromUI(focus?: string) {
+    return this.launchInvestigation(focus);
+  }
+
+  @callable()
+  async approvePostmortem(approvedBy: string) {
+    const inv = this.state.investigation;
+    if (!inv || inv.status !== "awaiting-approval") {
+      throw new Error("No draft is waiting for review.");
+    }
+    await this.approveWorkflow(inv.instanceId, {
+      reason: "Approved in the incident UI",
+      metadata: { approvedBy: approvedBy.trim() || "on-call" },
+    });
+    return { approved: true };
+  }
+
+  @callable()
+  async rejectPostmortem(feedback: string) {
+    const inv = this.state.investigation;
+    if (!inv || inv.status !== "awaiting-approval") {
+      throw new Error("No draft is waiting for review.");
+    }
+    const reason = feedback.trim() || "Rejected without notes";
+    this.setState({
+      ...this.state,
+      investigation: { ...inv, status: "rejected", feedback: reason },
+    });
+    await this.rejectWorkflow(inv.instanceId, { reason });
+    return { rejected: true };
+  }
+
+  // ---- Called by the workflow over RPC ------------------------------------
+
+  async getSnapshot(): Promise<IncidentSnapshot> {
+    const s = this.state;
+    const transcript = renderTranscript(
+      this.messages.slice(s.summarizedThrough),
+    );
+    return {
+      title: s.title,
+      severity: s.severity,
+      timeline: s.timeline,
+      summary: s.summary,
+      transcript: transcript.slice(-12000),
+    };
+  }
+
+  // Idempotent: a retried workflow step must not publish twice or add a second
+  // timeline entry.
+  async publishPostmortem(instanceId: string, draft: string, approvedBy: string) {
+    const approvedAt = new Date().toISOString();
+    this.sql`CREATE TABLE IF NOT EXISTS postmortems (
+      instance_id TEXT PRIMARY KEY,
+      body TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      approved_at TEXT NOT NULL
+    )`;
+    this.sql`INSERT OR IGNORE INTO postmortems (instance_id, body, approved_by, approved_at)
+      VALUES (${instanceId}, ${draft}, ${approvedBy}, ${approvedAt})`;
+
+    const inv = this.state.investigation;
+    if (inv?.instanceId === instanceId && inv.status === "published") return;
+
+    this.setState({
+      ...this.state,
+      investigation: {
+        instanceId,
+        status: "published",
+        draft,
+        approvedBy,
+      },
+      timeline: [
+        ...this.state.timeline,
+        {
+          at: approvedAt,
+          kind: "decision",
+          note: `Postmortem approved by ${approvedBy}`,
+        },
+      ],
+    });
+  }
+
+  // ---- Workflow lifecycle callbacks ---------------------------------------
+
+  async onWorkflowProgress(
+    _workflowName: string,
+    instanceId: string,
+    progress: unknown,
+  ) {
+    const inv = this.state.investigation;
+    const step = (progress as { step?: string })?.step;
+    if (inv?.instanceId === instanceId && inv.status === "running" && step) {
+      this.setState({ ...this.state, investigation: { ...inv, step } });
+    }
+  }
+
+  async onWorkflowError(
+    _workflowName: string,
+    instanceId: string,
+    error: string,
+  ) {
+    const inv = this.state.investigation;
+    if (inv?.instanceId === instanceId && inv.status !== "rejected") {
+      this.setState({
+        ...this.state,
+        investigation: { ...inv, status: "failed", error },
+      });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Investigation workflow: analyze -> draft -> wait for a human -> publish.
+// Each model call is its own durable step with retries, so a flaky call is
+// retried on its own and finished steps are never re-run.
+// ---------------------------------------------------------------------------
+type InvestigationParams = { focus?: string; previousFeedback?: string };
+
+const RETRY = {
+  retries: { limit: 3, delay: "5 seconds", backoff: "exponential" },
+  timeout: "2 minutes",
+} as const;
+
+export class InvestigationWorkflow extends AgentWorkflow<
+  IncidentAgent,
+  InvestigationParams
+> {
+  async run(
+    event: AgentWorkflowEvent<InvestigationParams>,
+    step: AgentWorkflowStep,
+  ) {
+    const { focus, previousFeedback } = event.payload;
+
+    const snapshot = await step.do("load-incident", async () =>
+      this.agent.getSnapshot(),
+    );
+
+    await this.reportProgress({ step: "analyzing", status: "running" });
+    const analysis = await step.do("analyze", RETRY, async () =>
+      this.complete(
+        "You analyze production incidents. Using only the provided record, list: " +
+        "1) what users experienced, 2) the sequence of events, 3) the most likely " +
+        "cause, clearly marked as a hypothesis when the record does not confirm it, " +
+        "4) what is still unknown. Do not invent facts.",
+        incidentRecord(snapshot) + (focus ? `\n\nResponder focus: ${focus}` : ""),
+      ),
+    );
+
+    await this.reportProgress({ step: "drafting", status: "running" });
+    const draft = await step.do("draft-postmortem", RETRY, async () =>
+      this.complete(
+        "Write a blameless postmortem in Markdown with these sections: Summary, " +
+        "Impact, Timeline, Root cause, What went well, What went poorly, Action " +
+        "items (each with an owner placeholder). Use only facts from the record " +
+        "and the analysis. Mark anything unconfirmed as unconfirmed.",
+        `${incidentRecord(snapshot)}\n\nAnalysis:\n${analysis}` +
+        (previousFeedback
+          ? `\n\nA reviewer rejected the previous draft with this feedback. Address it:\n${previousFeedback}`
+          : ""),
+      ),
+    );
+
+    await step.mergeAgentState({
+      investigation: {
+        instanceId: this.instanceId,
+        status: "awaiting-approval",
+        step: "waiting for review",
+        draft,
+      },
+    });
+
+    let approval: { approvedBy?: string } | null | undefined;
+    try {
+      approval = await this.waitForApproval<{ approvedBy?: string }>(step, {
+        timeout: "24 hours",
+      });
+    } catch {
+      // Rejected. The agent already stored the reviewer's feedback.
+      return { published: false };
+    }
+
+    if (!approval) {
+      await step.mergeAgentState({
+        investigation: {
+          instanceId: this.instanceId,
+          status: "rejected",
+          draft,
+          feedback: "No review within 24 hours.",
+        },
+      });
+      return { published: false };
+    }
+
+    const approvedBy = approval.approvedBy ?? "on-call";
+    await step.do("publish", async () =>
+      this.agent.publishPostmortem(this.instanceId, draft, approvedBy),
+    );
+
+    await step.reportComplete({ published: true });
+    return { published: true };
+  }
+
+  private async complete(system: string, prompt: string): Promise<string> {
+    const workersai = createWorkersAI({ binding: this.env.AI });
+    const { text } = await generateText({
+      model: workersai(MODEL),
+      system,
+      prompt,
+    });
+    if (!text.trim()) throw new Error("Model returned an empty response");
+    return text.trim();
+  }
+}
+
+function incidentRecord(s: IncidentSnapshot): string {
+  const timeline = s.timeline
+    .map((e) => `- ${e.at} [${e.kind}] ${e.note}`)
+    .join("\n");
+  return [
+    `Incident: ${s.title}`,
+    `Severity: ${s.severity ?? "not set"}`,
+    `Timeline:\n${timeline || "(empty)"}`,
+    s.summary ? `Earlier conversation summary:\n${s.summary}` : "",
+    `Recent conversation:\n${s.transcript}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export default {
@@ -210,5 +507,5 @@ export default {
       (await routeAgentRequest(request, env)) ||
       new Response("Not found", { status: 404 })
     );
-  }
+  },
 } satisfies ExportedHandler<Env>;

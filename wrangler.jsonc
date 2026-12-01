@@ -6,10 +6,12 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "cf-ai-incident-copilot",
 	"main": "src/server.ts",
-	"compatibility_date": "2026-06-11",
+	"compatibility_date": "2026-11-30",
 	"compatibility_flags": [
 		"nodejs_compat"
 	],
+	// Workflow callbacks route back to the agent by class name.
+	"keep_names": true,
 	"ai": {
 		"binding": "AI",
 		"remote": true
@@ -25,17 +27,34 @@
 	"durable_objects": {
 		"bindings": [
 			{
-				"class_name": "ChatAgent",
-				"name": "ChatAgent"
+				"class_name": "IncidentAgent",
+				"name": "IncidentAgent"
 			}
 		]
 	},
+	"workflows": [
+		{
+			"name": "investigation-workflow",
+			"binding": "INVESTIGATION_WORKFLOW",
+			"class_name": "InvestigationWorkflow"
+		}
+	],
 	"migrations": [
 		{
 			"new_sqlite_classes": [
 				"ChatAgent"
 			],
 			"tag": "v1"
+		},
+		{
+			// v1 (ChatAgent) is already deployed. Replace it; deletes ChatAgent storage.
+			"tag": "v2",
+			"new_sqlite_classes": [
+				"IncidentAgent"
+			],
+			"deleted_classes": [
+				"ChatAgent"
+			]
 		}
 	],
 	"observability": {
