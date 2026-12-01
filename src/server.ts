@@ -7,9 +7,11 @@ import {
   convertToModelMessages,
   generateText,
   pruneMessages,
+  simulateStreamingMiddleware,
   stepCountIs,
   streamText,
   tool,
+  wrapLanguageModel,
 } from "ai";
 import { z } from "zod";
 import { messageText, planCompaction, renderTranscript } from "./context";
@@ -87,14 +89,27 @@ export class IncidentAgent extends AIChatAgent<Env, IncidentState> {
     const recent = this.messages.slice(this.state.summarizedThrough);
 
     const result = streamText({
-      model: workersai(MODEL),
+      // Workers AI streams each tool-call fragment twice (top-level tool_calls and
+      // choices[0].delta.tool_calls) and workers-ai-provider 3.x/4.0 emits both, so
+      // streamed tool arguments arrive as invalid JSON. Generate non-streamed and
+      // replay as a stream instead.
+      // ponytail: replies arrive whole, not token by token; drop the middleware once
+      // the provider dedupes streamed tool calls.
+      model: wrapLanguageModel({
+        model: workersai(MODEL),
+        middleware: simulateStreamingMiddleware(),
+      }),
       system: this.systemPrompt(),
       messages: pruneMessages({
         messages: await convertToModelMessages(recent),
         toolCalls: "before-last-2-messages",
       }),
       tools: this.tools(),
-      stopWhen: stepCountIs(5),
+      // Llama makes one tool call per step; leave room for several calls plus the reply.
+      stopWhen: stepCountIs(10),
+      // Without this, model and tool errors vanish: the UI shows no reply and
+      // nothing is logged.
+      onError: ({ error }) => console.error("chat stream error", error),
     });
 
     return result.toUIMessageStreamResponse();
@@ -405,8 +420,14 @@ export class InvestigationWorkflow extends AgentWorkflow<
   ) {
     const { focus, previousFeedback } = event.payload;
 
-    const snapshot = await step.do("load-incident", async () =>
-      this.agent.getSnapshot(),
+    const snapshot = await step.do(
+      "load-incident",
+      async (): Promise<IncidentSnapshot> => {
+        // Annotate to drop the RPC stub's Disposable wrapper, which step.do
+        // cannot serialize.
+        const s: IncidentSnapshot = await this.agent.getSnapshot();
+        return s;
+      },
     );
 
     await this.reportProgress({ step: "analyzing", status: "running" });
@@ -436,7 +457,7 @@ export class InvestigationWorkflow extends AgentWorkflow<
 
     await step.mergeAgentState({
       investigation: {
-        instanceId: this.instanceId,
+        instanceId: this.workflowId,
         status: "awaiting-approval",
         step: "waiting for review",
         draft,
@@ -456,7 +477,7 @@ export class InvestigationWorkflow extends AgentWorkflow<
     if (!approval) {
       await step.mergeAgentState({
         investigation: {
-          instanceId: this.instanceId,
+          instanceId: this.workflowId,
           status: "rejected",
           draft,
           feedback: "No review within 24 hours.",
@@ -467,7 +488,7 @@ export class InvestigationWorkflow extends AgentWorkflow<
 
     const approvedBy = approval.approvedBy ?? "on-call";
     await step.do("publish", async () =>
-      this.agent.publishPostmortem(this.instanceId, draft, approvedBy),
+      this.agent.publishPostmortem(this.workflowId, draft, approvedBy),
     );
 
     await step.reportComplete({ published: true });
