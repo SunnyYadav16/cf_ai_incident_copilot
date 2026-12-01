@@ -2,17 +2,16 @@
 
 An on-call incident copilot built on Cloudflare. You describe what you're seeing, it helps you work the problem and keeps the incident timeline for you. When things are stable, a background workflow drafts a blameless postmortem, and nothing is saved until a person approves it.
 
-**Live demo:** `https://cf-ai-incident-copilot.<your-subdomain>.workers.dev` _(replace after deploy)_
-**Demo video:** _(link)_
+**Live demo:** https://cf-ai-incident-copilot.yadav-sunny.workers.dev
 
 ## How it maps to the assignment
 
-| Requirement | What this project uses | Where |
-|---|---|---|
-| LLM | Llama 3.3 70B (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) on Workers AI | `MODEL` in `src/server.ts` |
-| Workflow / coordination | Agent (Durable Object) per incident, plus a Cloudflare Workflow for analyze → draft → human review → publish | `IncidentAgent`, `InvestigationWorkflow` |
-| User input | Chat UI over WebSocket (`useAgent` + `useAgentChat`) | `src/app.tsx` |
-| Memory / state | Messages persisted in the agent's SQLite; incident state (timeline, severity, rolling summary, investigation) synced live to the UI; approved postmortems in a SQL table | `IncidentState`, `postmortems` table |
+| Requirement             | What this project uses                                                                                                                                                   | Where                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------- |
+| LLM                     | Llama 3.3 70B (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) on Workers AI                                                                                                 | `MODEL` in `src/server.ts`               |
+| Workflow / coordination | Agent (Durable Object) per incident, plus a Cloudflare Workflow for analyze → draft → human review → publish                                                             | `IncidentAgent`, `InvestigationWorkflow` |
+| User input              | Chat UI over WebSocket (`useAgent` + `useAgentChat`)                                                                                                                     | `src/app.tsx`                            |
+| Memory / state          | Messages persisted in the agent's SQLite; incident state (timeline, severity, rolling summary, investigation) synced live to the UI; approved postmortems in a SQL table | `IncidentState`, `postmortems` table     |
 
 ## Architecture
 
@@ -30,7 +29,7 @@ flowchart LR
 
 ## Design decisions
 
-**One Durable Object per incident.** Each incident is addressed by name (`?incident=<id>`), so every chat turn, tool call, and workflow callback for that incident lands on the same single-threaded instance. That gives one writer per incident without a lock or lease. Reloading the page reconnects to the same incident and the same conversation, and a reply that was streaming when the tab closed resumes.
+**One Durable Object per incident.** Each incident is addressed by name (`?incident=<id>`), so every chat turn, tool call, and workflow callback for that incident lands on the same single-threaded instance. That gives one writer per incident without a lock or lease. Reloading the page reconnects to the same incident and the same conversation. If the tab closes mid-reply, the turn keeps running on the server and the reply is there when the incident is reopened.
 
 **The chat agent stays fast; slow work goes to a Workflow.** Drafting a postmortem takes two model calls and then an open-ended wait for a human. Doing that inside a chat turn would block the conversation. The Workflow runs each model call as its own durable step with retries, so a failed call is retried alone and finished steps are not re-run. The wait for approval costs nothing while it waits.
 
@@ -68,7 +67,7 @@ npm run deploy
 ## Tests
 
 ```bash
-npx vitest run tests/context.test.ts
+npm test
 ```
 
 ## Limitations
