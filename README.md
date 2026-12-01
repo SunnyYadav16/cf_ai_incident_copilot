@@ -1,229 +1,63 @@
-# Agent Starter
+# cf_ai_incident_copilot
 
-![npm i agents command](./npm-agents-banner.svg)
+An on-call incident copilot built on Cloudflare. You describe what you're seeing, it helps you work the problem and keeps the incident timeline for you. When things are stable, a background workflow drafts a blameless postmortem, and nothing is saved until a person approves it.
 
-<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/cloudflare/agents-starter"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare"/></a>
+**Live demo:** `https://cf-ai-incident-copilot.<your-subdomain>.workers.dev` _(replace after deploy)_
+**Demo video:** _(link)_
 
-A starter template for building AI chat agents on Cloudflare, powered by the [Agents SDK](https://developers.cloudflare.com/agents/).
+## How it maps to the assignment
 
-Uses Workers AI (no API key required), with tools for weather, timezone detection, calculations with approval, task scheduling, and vision (image input).
+| Requirement | What this project uses | Where |
+|---|---|---|
+| LLM | Llama 3.3 70B (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) on Workers AI | `MODEL` in `src/server.ts` |
+| Workflow / coordination | Agent (Durable Object) per incident, plus a Cloudflare Workflow for analyze → draft → human review → publish | `IncidentAgent`, `InvestigationWorkflow` |
+| User input | Chat UI over WebSocket (`useAgent` + `useAgentChat`) | `src/app.tsx` |
+| Memory / state | Messages persisted in the agent's SQLite; incident state (timeline, severity, rolling summary, investigation) synced live to the UI; approved postmortems in a SQL table | `IncidentState`, `postmortems` table |
 
-## Quick start
+## Architecture
+
+```mermaid
+flowchart LR
+  UI[Browser: chat + incident record] <-- WebSocket --> A[IncidentAgent<br/>one Durable Object per incident]
+  A -- stream --> LLM[Workers AI<br/>Llama 3.3]
+  A -- runWorkflow --> W[InvestigationWorkflow]
+  W -- analyze, draft --> LLM
+  W -- waitForApproval --> A
+  UI -- approve / reject --> A
+  A -- approveWorkflow / rejectWorkflow --> W
+  W -- publishPostmortem RPC --> A
+```
+
+## Design decisions
+
+**One Durable Object per incident.** Each incident is addressed by name (`?incident=<id>`), so every chat turn, tool call, and workflow callback for that incident lands on the same single-threaded instance. That gives one writer per incident without a lock or lease. Reloading the page reconnects to the same incident and the same conversation, and a reply that was streaming when the tab closed resumes.
+
+**The chat agent stays fast; slow work goes to a Workflow.** Drafting a postmortem takes two model calls and then an open-ended wait for a human. Doing that inside a chat turn would block the conversation. The Workflow runs each model call as its own durable step with retries, so a failed call is retried alone and finished steps are not re-run. The wait for approval costs nothing while it waits.
+
+**A human approves before anything is saved.** The model drafts; a person approves or rejects with notes. Rejection feedback is passed into the next draft. The agent is told it cannot run commands or change systems and must not claim an action happened unless the responder said so.
+
+**Idempotent publish.** The publish step can be retried, so `publishPostmortem` uses `INSERT OR IGNORE` keyed on the workflow instance ID and skips the timeline entry if that instance is already published.
+
+**Token-budgeted context window.** Long incidents produce long chats. The model sees a rolling summary of older turns plus recent turns verbatim. When the unsummarized tail exceeds the budget, the oldest part is folded into the summary down to half the budget, so compaction runs once every several turns rather than on every turn. The logic is a pure function (`src/context.ts`) with unit tests. Token counts are a length-based estimate, not a tokenizer.
+
+**State is written before the workflow starts.** The agent generates the workflow instance ID itself and records `running` before calling `runWorkflow`, so the workflow's first update can't be overwritten by a late write from the agent.
+
+## Run locally
 
 ```bash
-npx create-cloudflare@latest --template cloudflare/agents-starter
-cd agents-starter
 npm install
+npx wrangler login
+npx wrangler types
 npm run dev
 ```
 
-> **Cloudflare authentication is required to run locally.** This template uses
-> Workers AI with `"ai": { "remote": true }` in `wrangler.jsonc`, and Workers AI
-> has no local simulator — so `npm run dev` opens a remote proxy session against
-> Cloudflare and needs you to be authenticated. Either run `wrangler login` once
-> in an interactive terminal, or set a `CLOUDFLARE_API_TOKEN` environment
-> variable (e.g. in a `.env` file). No third-party (OpenAI/Anthropic) key is
-> needed, but a Cloudflare login is.
+Open the local URL, click **Use a sample alert**, and send it. Then try:
 
-Open [http://localhost:5173](http://localhost:5173) to see your agent in action.
+1. "I rolled back to v2.30, latency is recovering." → added to the timeline
+2. "It's stable now, write up the postmortem." → workflow starts
+3. Reject the draft with a note, draft again, then approve
 
-Try these prompts to see the different features:
-
-- **"What's the weather in Paris?"** — server-side tool (runs automatically)
-- **"What timezone am I in?"** — client-side tool (browser provides the answer)
-- **"Calculate 5000 \* 3"** — approval tool (asks you before running)
-- **"Remind me in 5 minutes to take a break"** — scheduling
-- **Drop an image and ask "What's in this image?"** — vision (image understanding)
-
-## Project structure
-
-```
-src/
-  server.ts    # Chat agent with tools and scheduling
-  app.tsx      # Chat UI built with Kumo components
-  client.tsx   # React entry point
-  styles.css   # Tailwind + Kumo styles
-```
-
-## What's included
-
-- **AI Chat** — Streaming responses powered by Workers AI via `AIChatAgent`
-- **Image input** — Drag-and-drop, paste, or click to attach images for vision-capable models
-- **Three tool patterns** — server-side auto-execute, client-side (browser), and human-in-the-loop approval
-- **Scheduling** — one-time, delayed, and recurring (cron) tasks
-- **Reasoning display** — shows model thinking as it streams, collapses when done
-- **Debug mode** — toggle in the header to inspect raw message JSON for each message
-- **Kumo UI** — Cloudflare's design system with dark/light mode
-- **Real-time** — WebSocket connection with automatic reconnection and message persistence
-
-## Making it your own
-
-### Name your project
-
-Update the name in `package.json` and `wrangler.jsonc` — the `name` in `wrangler.jsonc` becomes your deployed Worker's URL (`<name>.<subdomain>.workers.dev`).
-
-### Change the system prompt
-
-Edit the `system` string in `server.ts` to give your agent a different personality or focus area. This is the most impactful single change you can make.
-
-### Replace the demo tools with real ones
-
-The starter ships with demo tools (`getWeather` returns random data, `calculate` does basic arithmetic). Replace them with real implementations:
-
-```ts
-// In server.ts, replace a demo tool with a real API call:
-getWeather: tool({
-  description: "Get the current weather for a city",
-  inputSchema: z.object({ city: z.string() }),
-  execute: async ({ city }) => {
-    const res = await fetch(`https://api.weather.example/${city}`);
-    return res.json();
-  }
-}),
-```
-
-### Add your own tools
-
-Add new tools to the `tools` object in `server.ts`. There are three patterns:
-
-```ts
-// Auto-execute: runs on the server, no user interaction
-myTool: tool({
-  description: "...",
-  inputSchema: z.object({ /* ... */ }),
-  execute: async (input) => { /* return result */ }
-}),
-
-// Client-side: no execute function, browser provides the result
-// Handle it in app.tsx via the onToolCall callback
-browserTool: tool({
-  description: "...",
-  inputSchema: z.object({ /* ... */ })
-}),
-
-// Approval: add needsApproval to gate execution
-sensitiveTool: tool({
-  description: "...",
-  inputSchema: z.object({ /* ... */ }),
-  needsApproval: async (input) => true, // or conditional logic
-  execute: async (input) => { /* runs after approval */ }
-}),
-```
-
-### Customize scheduled task behavior
-
-When a scheduled task fires, `executeTask` runs on the server. It does its work and then uses `this.broadcast()` to notify connected clients (shown as a toast notification in the UI). Replace it with your own logic:
-
-```ts
-async executeTask(description: string, task: Schedule<string>) {
-  // Do the actual work
-  await sendEmail({ to: "user@example.com", subject: description });
-
-  // Notify connected clients
-  this.broadcast(
-    JSON.stringify({ type: "scheduled-task", description, timestamp: new Date().toISOString() })
-  );
-}
-```
-
-> **Why `broadcast()` instead of `saveMessages()`?** Injecting into chat history can cause the AI to see the notification as new context and re-trigger the same task in a loop. `broadcast()` sends a one-off event that the client displays separately from the conversation.
-
-### Remove scheduling
-
-If you don't need scheduling, remove `scheduleTask`, `getScheduledTasks`, and `cancelScheduledTask` from the tools object, the `executeTask` method, and the schedule-related imports (`getSchedulePrompt`, `scheduleSchema`, `Schedule`).
-
-### Add state beyond chat messages
-
-Use `this.setState()` and `this.state` for real-time state that syncs to all connected clients. See [Store and sync state](https://developers.cloudflare.com/agents/api-reference/store-and-sync-state/).
-
-### Add callable methods
-
-Expose agent methods as typed RPC that your client can call directly:
-
-```ts
-import { callable } from "agents";
-
-export class ChatAgent extends AIChatAgent<Env> {
-  @callable()
-  async getStats() {
-    return { messageCount: this.messages.length };
-  }
-}
-
-// Client-side:
-const stats = await agent.call("getStats");
-```
-
-See [Callable methods](https://developers.cloudflare.com/agents/api-reference/callable-methods/).
-
-### Connect to MCP servers
-
-Add external tools from MCP servers:
-
-```ts
-async onChatMessage(onFinish, options) {
-  // Connect to an MCP server
-  await this.mcp.connect("https://my-mcp-server.example/sse");
-
-  const result = streamText({
-    // ...
-    tools: {
-      ...myTools,
-      ...this.mcp.getAITools() // Include MCP tools
-    }
-  });
-}
-```
-
-See [MCP Client API](https://developers.cloudflare.com/agents/api-reference/mcp-client-api/).
-
-## Use a different AI model provider
-
-The starter uses [Workers AI](https://developers.cloudflare.com/workers-ai/) by default (no API key needed). To use a different provider:
-
-### OpenAI
-
-```bash
-npm install @ai-sdk/openai
-```
-
-```ts
-// In server.ts, replace the model:
-import { openai } from "@ai-sdk/openai";
-
-// Inside onChatMessage:
-const result = streamText({
-  model: openai("gpt-5.2")
-  // ...
-});
-```
-
-Create a `.env` file with your API key:
-
-```
-OPENAI_API_KEY=your-key-here
-```
-
-### Anthropic
-
-```bash
-npm install @ai-sdk/anthropic
-```
-
-```ts
-import { anthropic } from "@ai-sdk/anthropic";
-
-const result = streamText({
-  model: anthropic("claude-sonnet-4-20250514")
-  // ...
-});
-```
-
-Create a `.env` file with your API key:
-
-```
-ANTHROPIC_API_KEY=your-key-here
-```
+Note: Workers AI calls go to Cloudflare even in local dev, so you need to be logged in.
 
 ## Deploy
 
@@ -231,15 +65,19 @@ ANTHROPIC_API_KEY=your-key-here
 npm run deploy
 ```
 
-Your agent is live on Cloudflare's global network. Messages persist in SQLite, streams resume on disconnect, and the agent hibernates when idle.
+## Tests
 
-## Learn more
+```bash
+npx vitest run tests/context.test.ts
+```
 
-- [Agents SDK documentation](https://developers.cloudflare.com/agents/)
-- [Build a chat agent tutorial](https://developers.cloudflare.com/agents/getting-started/build-a-chat-agent/)
-- [Chat agents API reference](https://developers.cloudflare.com/agents/api-reference/chat-agents/)
-- [Workers AI models](https://developers.cloudflare.com/workers-ai/models/)
+## Limitations
 
-## License
+- Token counts are estimated from text length.
+- Latency is not instrumented.
+- There is no authentication: anyone with an incident URL can open it. A real deployment would put Cloudflare Access in front.
+- Sample incidents are made up.
 
-MIT
+## AI assistance
+
+Built with AI coding assistance. Prompts are in [PROMPTS.md](./PROMPTS.md).
